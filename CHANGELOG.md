@@ -5,6 +5,38 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/). Git commit messages contain only
 the version number; this file holds the descriptions.
 
+## [0.2.0] - 2026-11-28
+
+### Added
+
+- Strict checks of the data folder (never the original's folder, inside it,
+  one of its parents, `/`, the home folder or other top-level folders) at
+  install, rebuild and `uninstall --purge`.
+- App names containing `/`, `:` or a leading dot are refused.
+- The original is also found in `~/Applications/Claude.app`.
+- `install` explains the one-time keychain prompt and the sign-in step.
+
+### Changed
+
+- Launch-time sync reads only the two version numbers when nothing changed
+  (about 0.2 s per launch).
+- Code signing errors are shown; errors during launch-time sync are written
+  to `~/Library/Logs/claude-mac-instances.log`.
+- A failed icon generation no longer stops a build; the copy keeps Claude's
+  icon.
+- A rebuild re-checks the version after waiting for another build.
+
+### Fixed
+
+- `--app PATH` now refers to exactly that app. Before, a path that was not a
+  copy fell back to the default copy, so `uninstall --app` or `update --app`
+  with a wrong path acted on "Claude 2".
+- Plist reads of a missing `Info.plist` returned PlistBuddy's message as a
+  value, which let the "not created by this tool" check pass for bundles
+  without an `Info.plist`.
+- `--data-dir /` was silently replaced by the default folder instead of
+  being refused.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added
@@ -29,4 +61,5 @@ the version number; this file holds the descriptions.
 - Documentation: README and docs/ARCHITECTURE.md with the investigation of
   Claude Desktop's internals, alternatives and existing projects.
 
+[0.2.0]: https://github.com/johstn8/claude-mac-instances/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/johstn8/claude-mac-instances/releases/tag/v0.1.0

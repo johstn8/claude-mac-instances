@@ -11,7 +11,7 @@
 
 set -euo pipefail
 
-TOOL_VERSION="0.1.0"
+TOOL_VERSION="0.2.0"
 TOOL_NAME="claude-mac-instances"
 
 PB=/usr/libexec/PlistBuddy
@@ -24,6 +24,9 @@ LOG_FILE="$HOME/Library/Logs/$TOOL_NAME.log"
 
 DEFAULT_NAME="Claude 2"
 DEFAULT_SOURCE="/Applications/Claude.app"
+if [ ! -d "$DEFAULT_SOURCE" ] && [ -d "$HOME/Applications/Claude.app" ]; then
+  DEFAULT_SOURCE="$HOME/Applications/Claude.app"
+fi
 DEFAULT_DEST="$HOME/Applications"
 DEFAULT_HUE=210
 
@@ -57,7 +60,9 @@ sign() { # identity bundle-id entitlements path
   fi
 }
 
-plist_get() { "$PB" -c "Print :$2" "$1" 2>/dev/null; }
+# PlistBuddy reports a missing file on stdout with exit status 0, so check
+# for the file first.
+plist_get() { [ -f "$1" ] && "$PB" -c "Print :$2" "$1" 2>/dev/null; }
 
 # Top-level or keypath values; plutil copes with spaces in values.
 plist_set() { /usr/bin/plutil -replace "$2" "-$3" "$4" "$1"; } # file key type value
@@ -67,11 +72,12 @@ plist_delete() { "$PB" -c "Delete :$2" "$1" >/dev/null 2>&1 || true; }
 
 plist_count() { # number of items in an array, 0 if missing
   local n=0
+  [ -f "$1" ] || { echo 0; return; }
   while "$PB" -c "Print :$2:$n" "$1" >/dev/null 2>&1; do n=$((n + 1)); done
   echo "$n"
 }
 
-expand_path() { # expand a leading ~ and make the path absolute
+expand_path() { # expand a leading ~, make the path absolute, drop trailing /
   local p="$1"
   case "$p" in
     "~")   p="$HOME" ;;
@@ -81,7 +87,8 @@ expand_path() { # expand a leading ~ and make the path absolute
     /*) ;;
     *)  p="$PWD/$p" ;;
   esac
-  printf '%s\n' "${p%/}"
+  while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  printf '%s\n' "$p"
 }
 
 slugify() {
@@ -104,6 +111,29 @@ instance_pids() {
 }
 
 is_running() { [ -n "$(instance_pids "$1")" ]; }
+
+# A copy's data folder must be its own: not the original's folder, not inside
+# it, not one of its parents (which would include it), never $HOME or /.
+check_data_dir() {
+  local d orig="$HOME/Library/Application Support/Claude"
+  d="$(expand_path "$1")"
+  case "$d" in
+    ""|/|"$HOME") die "unsafe data folder: '$1'" ;;
+    "$orig"|"$orig"/*) die "the data folder must be separate from the original's ($orig)" ;;
+  esac
+  case "$orig/" in "$d"/*) die "the data folder must not contain the original's data ($d)" ;; esac
+  case "$d" in
+    "$HOME/Library"|"$HOME/Library/Application Support"|"$HOME/Library/Caches"|"$HOME/Documents"|"$HOME/Desktop")
+      die "unsafe data folder: '$d'" ;;
+  esac
+}
+
+check_name() {
+  case "$1" in
+    ""|.*|*/*|*:*) die "invalid app name: '$1'" ;;
+    Claude|claude) die "the name must differ from \"Claude\"" ;;
+  esac
+}
 
 verify_source() {
   local src="$1"
@@ -218,7 +248,10 @@ build_copy() {
   local contents="$stage/Contents" plist="$stage/Contents/Info.plist" ent n i rank
 
   # 1. Clone. On APFS this shares all blocks with the original (~0 bytes).
-  /bin/cp -Rc "$src" "$stage" 2>/dev/null || /usr/bin/ditto "$src" "$stage"
+  if ! /bin/cp -Rc "$src" "$stage" 2>/dev/null; then
+    rm -rf "$stage"
+    /usr/bin/ditto "$src" "$stage"
+  fi
 
   # 2. Anthropic's provisioning profile does not apply to the copy.
   rm -f "$contents/embedded.provisionprofile"
@@ -394,34 +427,38 @@ parse_common() { # sets NAME DEST etc. from "$@"; leftover args are an error
   [ -n "$DATA_DIR" ] || DATA_DIR="$HOME/Library/Application Support/$NAME"
 }
 
-# Locate an installed copy: --app, else NAME in DEST, else NAME in /Applications.
+is_copy() { [ -n "$(plist_get "$1/Contents/Info.plist" ClaudeInstanceToolVersion || true)" ]; }
+
+# Locate an installed copy: exactly --app if given, else NAME in DEST, else
+# NAME in /Applications.
 find_copy() {
   local c
-  for c in "$APP_ARG" "$DEST/$NAME.app" "/Applications/$NAME.app"; do
-    [ -n "$c" ] || continue
-    if [ -n "$(plist_get "$c/Contents/Info.plist" ClaudeInstanceToolVersion)" ]; then
-      printf '%s\n' "$c"; return 0
-    fi
+  if [ -n "$APP_ARG" ]; then
+    is_copy "$APP_ARG" || die "$APP_ARG was not created by this tool"
+    printf '%s\n' "$APP_ARG"; return 0
+  fi
+  for c in "$DEST/$NAME.app" "/Applications/$NAME.app"; do
+    if is_copy "$c"; then printf '%s\n' "$c"; return 0; fi
   done
   return 1
 }
 
 cmd_install() {
   parse_common "$@"
-  local app="$DEST/$NAME.app" slug bundle_id identity original_data
+  local app="$DEST/$NAME.app" slug bundle_id identity
 
   [ "$(uname -s)" = Darwin ] || die "macOS only"
   verify_source "$SOURCE"
+  check_name "$NAME"
   slug="$(slugify "$NAME")"
-  [ -n "$slug" ] || die "invalid name: $NAME"
+  [ -n "$slug" ] || die "invalid app name: $NAME"
   bundle_id="local.$TOOL_NAME.$slug"
 
   # Guard rails: never share anything with the original.
-  original_data="$HOME/Library/Application Support/Claude"
-  [ "$NAME" != "Claude" ] || die "the name must differ from \"Claude\""
   [ "$app" != "$SOURCE" ] || die "refusing to overwrite the original app"
-  [ "$(expand_path "$DATA_DIR")" != "$original_data" ] || die "the data folder must differ from the original's"
-  if [ -e "$app" ] && [ -z "$(plist_get "$app/Contents/Info.plist" ClaudeInstanceToolVersion)" ]; then
+  check_data_dir "$DATA_DIR"
+  DATA_DIR="$(expand_path "$DATA_DIR")"
+  if [ -e "$app" ] && ! is_copy "$app"; then
     die "$app exists and was not created by this tool; refusing to replace it"
   fi
   if is_running "$app"; then die "\"$NAME\" is running; quit it first"; fi
@@ -440,7 +477,10 @@ cmd_install() {
   /usr/bin/mdimport "$app" >/dev/null 2>&1 || true
   log "installed \"$NAME\" $(plist_get "$app/Contents/Info.plist" CFBundleShortVersionString) at $app"
   say "Installed: $app"
-  say "Open it from Spotlight, Launchpad or the Dock and sign in with your second account."
+  say ""
+  say "Next: open \"$NAME\" (Spotlight, Launchpad or Finder). On its first start macOS"
+  say "asks to let it use \"Claude Safe Storage\" in your keychain: enter your login"
+  say "password and choose Always Allow. Then sign in with your second account."
 }
 
 # Rebuild an installed copy from its source using the settings stored in it.
@@ -455,6 +495,9 @@ rebuild() { # app force
   hue="$(plist_get "$plist" ClaudeInstanceHue || echo "$DEFAULT_HUE")"
   identity="$(plist_get "$plist" ClaudeInstanceSignIdentity || echo -)"
   [ -n "$name" ] && [ -n "$src" ] && [ -n "$data_dir" ] || die "$app was not created by this tool"
+  case "$bundle_id" in local.*) ;; *) die "$app was not created by this tool" ;; esac
+  check_name "$name"
+  check_data_dir "$data_dir"
 
   have="$(plist_get "$plist" CFBundleVersion)"
   want="$(plist_get "$src/Contents/Info.plist" CFBundleVersion || true)"
@@ -471,6 +514,11 @@ rebuild() { # app force
   fi
 
   acquire_lock "$bundle_id"
+  # Another launch may have finished the same rebuild while we waited.
+  have="$(plist_get "$plist" CFBundleVersion || true)"
+  if [ "$force" = 0 ] && [ "$have" = "$want" ]; then
+    return 0
+  fi
   WORK_DIR="$(new_workdir)"
   say "Updating \"$name\": $have -> $want"
   build_copy "$src" "$WORK_DIR/$name.app" "$name" "$bundle_id" "$data_dir" "$hue" "$identity" \
@@ -494,6 +542,7 @@ cmd_sync() {
   parse_common "$@"
   local app="$APP_ARG" src
   [ -n "$app" ] || die "sync needs --app"
+  is_copy "$app" || die "$app was not created by this tool"
   src="$(plist_get "$app/Contents/Info.plist" ClaudeInstanceSource || true)"
   [ -n "$src" ] || die "$app was not created by this tool"
   [ "$(plist_get "$app/Contents/Info.plist" CFBundleVersion)" != \
@@ -563,10 +612,10 @@ cmd_uninstall() {
 
   say "Removing \"$NAME\""
   "$LSREGISTER" -u "$app" >/dev/null 2>&1 || true
+  [ "$PURGE" = 0 ] || [ -z "$data_dir" ] || check_data_dir "$data_dir"
   move_to_trash "$app"
   if [ "$PURGE" = 1 ]; then
-    [ "$data_dir" != "$HOME/Library/Application Support/Claude" ] || die "refusing to touch the original's data"
-    move_to_trash "$data_dir"
+    [ -z "$data_dir" ] || move_to_trash "$data_dir"
     move_to_trash "$HOME/Library/Preferences/$bundle_id.plist"
     move_to_trash "$HOME/Library/Caches/$bundle_id"
     move_to_trash "$HOME/Library/Caches/$bundle_id.ShipIt"
