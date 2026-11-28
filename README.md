@@ -74,9 +74,11 @@ ad-hoc signature.
    'Claude Safe Storage' in your keychain."* Enter your login password and
    choose **Always Allow**. (This is the key Claude uses to encrypt its local
    data. See [Limitations](#limitations).)
-3. Sign in with your second account. Use the sign-in button **in Claude 2
-   right after opening it**: sign-in links (`claude://…`) are delivered to the
-   Claude app that was opened most recently.
+3. Sign in with your second account. Sign-in opens in Apple's sign-in window
+   inside Claude 2, so it works whichever Claude app was opened last. Only if
+   that window fails does Claude fall back to your browser. The browser then
+   hands the sign-in back through a `claude://` link, which goes to the Claude
+   app opened most recently, so in that case quit and reopen Claude 2 first.
 
 Both apps stay signed in across restarts and reboots.
 
@@ -137,11 +139,16 @@ Shared:
 These were investigated on Claude 7.37095.0 (Electron 45). Details and
 reasons are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-- **`claude://` links go to the most recently opened Claude.** Both apps must
-  register the scheme so each can receive its own sign-in callback, and Claude
-  re-registers itself at every start. Sign in right after opening the app you
-  want to sign in to. To sign the original in again, quit and reopen it first.
-  The same applies to "Open in Claude" links from the web or the CLI.
+- **`claude://` links go to the most recently opened Claude.** Claude
+  registers itself for the scheme at every start. This affects "Open in
+  Claude" links from the web, hand-offs from the Claude Code CLI, connector
+  sign-ins that finish in the browser, and sign-in when it falls back to the
+  browser. Normal sign-in uses Apple's sign-in window and is not affected. To
+  send links to a particular app, quit and reopen it.
+- **No Secure Enclave device key.** The original identifies your Mac to
+  Anthropic with a hardware key that only Anthropic's signature may use. The
+  second app connects without a device ID, so features that reach this Mac
+  from claude.ai or the mobile app may be limited in the second app.
 - **Shared encryption key.** Electron names its keychain item after the app's
   internal name ("Claude"), which cannot be changed without patching
   integrity-protected Electron files. Both apps therefore use the same key to

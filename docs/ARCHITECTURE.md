@@ -21,8 +21,9 @@ be handled, and the solution should be as small as possible.
 | Electron fuses | cookie encryption **on**, embedded asar integrity validation **on**, only-load-app-from-asar **on**, run-as-node / `NODE_OPTIONS` / inspect arguments **off** |
 | Data folder | Electron `userData` = `~/Library/Application Support/<app name>`; app name = `productName` "Claude" from `app.asar/package.json` |
 | Single instance | `app.requestSingleInstanceLock()` per data folder; a second process on the same folder hands over and quits |
-| Entitlements | apple-events, allow-jit, audio-input, bluetooth, camera, print, usb, location, photos, **virtualization** (Cowork VM), plus team-bound `application-identifier`, `team-identifier` and `keychain-access-groups` (WebAuthn/Touch ID, Microsoft identity) backed by `embedded.provisionprofile` |
-| URL schemes | `claude://` (sign-in callbacks, deep links) and `msauth.com.anthropic.claudefordesktop://` (Microsoft SSO) |
+| Entitlements | apple-events, allow-jit, audio-input, bluetooth, camera, print, usb, location, photos, **virtualization** (Cowork VM), plus team-bound `application-identifier`, `team-identifier` and `keychain-access-groups` (WebAuthn/Touch ID, Microsoft identity, Secure Enclave device key) backed by `embedded.provisionprofile` |
+| URL schemes | `claude://` (deep links, fallback for sign-in callbacks) and `msauth.com.anthropic.claudefordesktop://` (Microsoft SSO) |
+| Sign-in | `ASWebAuthenticationSession` (Apple's sign-in sheet) for `/sso/authorize`. The sheet hands the `claude://` callback straight back to the app that opened it, without Launch Services. Only if the sheet is unavailable or fails does Claude fall back to the system browser, whose `claude://` callback is routed by Launch Services |
 | Updates | Electron `autoUpdater` (Squirrel.Mac, JSON feed). Squirrel only installs an update whose code signature satisfies the running app's designated requirement |
 | Keychain | Chromium `OSCrypt` item, service "Claude Safe Storage", account "Claude Key"; encrypts cookies and stored tokens |
 | Helpers | `Claude Helper (*)` apps (Electron), `Contents/Helpers/*` (disclaimer, chrome-native-host, app-cu-helper, …), native Node modules in `app.asar.unpacked` (Cowork VM via Virtualization.framework, computer use, node-pty) |
@@ -93,7 +94,7 @@ Claude 2.app                      APFS clone of Claude.app
 | `CFBundleName` | unchanged `Claude` | Electron derives the helper-app names (`Claude Helper.app`) from it; changing it is fatal at launch |
 | `CFBundleExecutable` | `claude-instance-launcher` | Injects `--user-data-dir` for every kind of launch (Dock, Spotlight, Finder, login item, URL) |
 | `CFBundleIconFile` / `CFBundleIconName` | new icns / removed | `CFBundleIconName` selects Claude's `Assets.car` icon and would win |
-| `CFBundleURLTypes` | keep `claude`, drop `msauth.*` | The copy must receive its own sign-in callbacks; the Microsoft scheme is tied to Anthropic's bundle ID and would compete with the original |
+| `CFBundleURLTypes` | keep `claude`, drop `msauth.*` | Deep links and the browser fallback of sign-in can reach the copy; the Microsoft scheme is tied to Anthropic's bundle ID and would compete with the original |
 | `CFBundleDocumentTypes` | `LSHandlerRank = Alternate` | The original stays the default for `.dxt`, `.mcpb`, `.skill`, etc.; the copy still accepts dropped files |
 | `UTExportedTypeDeclarations` | moved to `UTImportedTypeDeclarations` | Only the original declares Anthropic's file types |
 | `LSArchitecturePriority` | `arm64, x86_64` | The launcher is a script; this keeps Launch Services from choosing Rosetta |
@@ -171,7 +172,8 @@ continues with the existing copy.
 | Notifications | Separate bundle IDs: separate permission and grouping |
 | Privacy permissions (TCC) | Requested separately by the copy |
 | Keychain | Same item "Claude Safe Storage" (name follows the internal app name). The copy needs one "Always Allow"; the item itself is never modified |
-| `claude://` | Claude calls `setAsDefaultProtocolClient("claude")` after its main window loads, on every start. The most recently started app receives `claude://` links, including sign-in callbacks |
+| `claude://` | Claude calls `setAsDefaultProtocolClient("claude")` on every start. The most recently started app receives `claude://` links: "Open in Claude" links, Claude Code hand-offs, connector sign-ins that finish in the browser, and sign-in callbacks only when sign-in falls back to the browser. Regular sign-in through Apple's sign-in sheet is not affected |
+| Device key | The original identifies this Mac to Anthropic with a Secure Enclave key, which needs the team-bound `keychain-access-groups` entitlement. The copy cannot read it (`SecItemCopyMatching` fails with -34018, `errSecMissingEntitlement`) and connects Claude's remote-tools bridge without a device ID (`device_id none` in the log; the original logs `device_id keyed`) |
 | `msauth.*://` | Only the original |
 | File types | Original remains the default handler |
 | Claude in Chrome | Native-messaging manifest `com.anthropic.claude_browser_extension` points to the app that registered it last |
@@ -234,12 +236,19 @@ Done on the development machine (Claude 7.37095.0, macOS 27.3 beta):
   the Trash; the original is unaffected.
 - After a launch, the copy owns `claude://`; the original reclaims it when it
   next starts.
+- Signing in to a second account in the copy works through Apple's sign-in
+  sheet. The two apps then report different account and organization IDs and
+  keep separate Code-tab and Cowork session folders.
+- After quitting and reopening, the copy is still signed in and macOS does
+  not ask for keychain access again.
+- In the copy, Cowork's virtualization check passes, and Claude Code (2.1.331)
+  downloads and installs into the copy's own data folder.
 - Guard rails refuse: the name "Claude", names with `/`, `:` or a leading
   dot, the original's data folder or anything inside or above it, `/` and the
   home folder, replacing or removing apps the tool did not create (with or
   without an `Info.plist`), non-Anthropic source apps, unknown signing
   identities, and invalid hues.
 
-Steps that need a person: granting keychain access, signing in to the second
-account, and checking account-dependent features (chat, projects, artifacts,
-uploads, connectors, Cowork, Claude Code, MCP, notifications) in the copy.
+Not verified, because it needs a person using the copy: chats, projects,
+artifacts, uploads, connectors, Cowork tasks, Claude Code sessions, MCP
+servers and notifications.
