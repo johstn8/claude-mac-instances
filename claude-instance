@@ -1,0 +1,597 @@
+#!/bin/bash
+#
+# claude-instance - build and maintain a second, independent copy of the
+# official Claude Desktop app for macOS.
+#
+# The copy is an APFS clone of /Applications/Claude.app with its own bundle
+# identifier, name, icon and data folder. Claude's own code is not modified.
+# See docs/ARCHITECTURE.md for how and why.
+#
+# Copyright (c) 2026 Johann Stein. MIT License.
+
+set -euo pipefail
+
+TOOL_VERSION="0.1.0"
+TOOL_NAME="claude-mac-instances"
+
+PB=/usr/libexec/PlistBuddy
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+ANTHROPIC_REQUIREMENT='anchor apple generic and certificate leaf[subject.OU] = "Q6L2SF6YDW"'
+LAUNCHER_NAME="claude-instance-launcher"
+ICON_FILE="claude-instance.icns"
+WORK_ROOT="$HOME/Library/Caches/$TOOL_NAME"
+LOG_FILE="$HOME/Library/Logs/$TOOL_NAME.log"
+
+DEFAULT_NAME="Claude 2"
+DEFAULT_SOURCE="/Applications/Claude.app"
+DEFAULT_DEST="$HOME/Applications"
+DEFAULT_HUE=210
+
+# Entitlements of the original that are tied to Anthropic's team and
+# provisioning profile. They cannot be carried over to a re-signed copy.
+RESTRICTED_ENTITLEMENTS=(
+  com.apple.application-identifier
+  com.apple.developer.team-identifier
+  keychain-access-groups
+)
+
+QUIET=0
+
+# ---------------------------------------------------------------- helpers ---
+
+log() {
+  mkdir -p "$(dirname "$LOG_FILE")"
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
+}
+
+say()  { [ "$QUIET" = 1 ] || printf '%s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; [ "$QUIET" = 0 ] || log "warning: $*"; }
+die()  { printf 'error: %s\n' "$*" >&2; [ "$QUIET" = 0 ] || log "error: $*"; exit 1; }
+
+sign() { # identity bundle-id entitlements path
+  local out
+  if ! out="$(/usr/bin/codesign --force --sign "$1" --identifier "$2" \
+                --options runtime --entitlements "$3" "$4" 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    die "code signing failed for $4"
+  fi
+}
+
+plist_get() { "$PB" -c "Print :$2" "$1" 2>/dev/null; }
+
+# Top-level or keypath values; plutil copes with spaces in values.
+plist_set() { /usr/bin/plutil -replace "$2" "-$3" "$4" "$1"; } # file key type value
+
+# PlistBuddy for keys that contain dots (entitlements).
+plist_delete() { "$PB" -c "Delete :$2" "$1" >/dev/null 2>&1 || true; }
+
+plist_count() { # number of items in an array, 0 if missing
+  local n=0
+  while "$PB" -c "Print :$2:$n" "$1" >/dev/null 2>&1; do n=$((n + 1)); done
+  echo "$n"
+}
+
+expand_path() { # expand a leading ~ and make the path absolute
+  local p="$1"
+  case "$p" in
+    "~")   p="$HOME" ;;
+    "~/"*) p="$HOME/${p#\~/}" ;;
+  esac
+  case "$p" in
+    /*) ;;
+    *)  p="$PWD/$p" ;;
+  esac
+  printf '%s\n' "${p%/}"
+}
+
+slugify() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed -e 's/^-*//' -e 's/-*$//'
+}
+
+script_path() {
+  local p="${BASH_SOURCE[0]}"
+  case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
+  printf '%s\n' "$p"
+}
+
+# Process IDs of Claude main processes started from this bundle.
+instance_pids() {
+  local bin="$1/Contents/MacOS/Claude"
+  /bin/ps -axo pid=,comm= | while read -r pid comm; do
+    [ "$comm" = "$bin" ] && echo "$pid"
+  done
+  return 0
+}
+
+is_running() { [ -n "$(instance_pids "$1")" ]; }
+
+verify_source() {
+  local src="$1"
+  [ -d "$src/Contents" ] || die "Claude not found at $src"
+  [ "$(plist_get "$src/Contents/Info.plist" CFBundleIdentifier)" = "com.anthropic.claudefordesktop" ] \
+    || die "$src is not the official Claude Desktop app"
+  /usr/bin/codesign --verify -R="$ANTHROPIC_REQUIREMENT" "$src" 2>/dev/null \
+    || die "$src does not carry a valid Anthropic signature (is an update being installed?)"
+}
+
+# Resolve --sign: "auto" uses an Apple Development identity when one exists,
+# otherwise ad-hoc ("-"). Identities are stored by SHA-1 fingerprint.
+resolve_identity() {
+  local want="$1" line
+  case "$want" in
+    -|adhoc|ad-hoc) echo "-"; return ;;
+    auto)
+      line="$(/usr/bin/security find-identity -v -p codesigning 2>/dev/null | grep -m1 '"Apple Development: ' || true)"
+      if [ -n "$line" ]; then
+        echo "$line" | awk '{print $2}'
+      else
+        echo "-"
+      fi
+      return ;;
+  esac
+  line="$(/usr/bin/security find-identity -v -p codesigning 2>/dev/null | grep -F -- "$want" | head -1 || true)"
+  [ -n "$line" ] || die "signing identity not found or not valid: $want"
+  echo "$line" | awk '{print $2}'
+}
+
+identity_label() {
+  if [ "$1" = "-" ]; then
+    echo "ad-hoc"
+  else
+    /usr/bin/security find-identity -v -p codesigning 2>/dev/null | grep -F "$1" | sed -E 's/^ *[0-9]+\) [0-9A-F]+ "(.*)"$/\1/' | head -1
+  fi
+}
+
+identity_is_valid() {
+  [ "$1" = "-" ] && return 0
+  /usr/bin/security find-identity -v -p codesigning 2>/dev/null | grep -qF "$1"
+}
+
+# ------------------------------------------------------------------- icon ---
+
+# Hue-shift every image of an iconset in place with Core Image (via JXA).
+recolor_iconset() {
+  local dir="$1" hue="$2"
+  local files=("$dir"/*.png)
+  /usr/bin/osascript -l JavaScript - "$hue" "${files[@]}" <<'JXA' >/dev/null
+ObjC.import('Cocoa');
+ObjC.import('QuartzCore');
+function run(argv) {
+  const angle = parseFloat(argv[0]) * Math.PI / 180;
+  argv.slice(1).forEach(function (path) {
+    const input = $.CIImage.imageWithContentsOfURL($.NSURL.fileURLWithPath(path));
+    if (input.isNil()) throw new Error('cannot read ' + path);
+    const hue = $.CIFilter.filterWithName('CIHueAdjust');
+    hue.setValueForKey(input, 'inputImage');
+    hue.setValueForKey($.NSNumber.numberWithDouble(angle), 'inputAngle');
+    const tone = $.CIFilter.filterWithName('CIColorControls');
+    tone.setValueForKey(hue.outputImage, 'inputImage');
+    tone.setValueForKey($.NSNumber.numberWithDouble(0.92), 'inputSaturation');
+    const rep = $.NSBitmapImageRep.alloc.initWithCIImage(tone.outputImage);
+    const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());
+    if (!png.writeToFileAtomically(path, true)) throw new Error('cannot write ' + path);
+  });
+  return 'ok';
+}
+JXA
+}
+
+make_icon() { # source-app hue output.icns workdir -> non-zero on failure
+  local src="$1" hue="$2" out="$3" tmp="$4/icon.iconset" icon
+  icon="$(plist_get "$src/Contents/Info.plist" CFBundleIconFile || echo electron.icns)"
+  case "$icon" in *.icns) ;; *) icon="$icon.icns" ;; esac
+  [ -f "$src/Contents/Resources/$icon" ] || return 1
+  /usr/bin/iconutil -c iconset -o "$tmp" "$src/Contents/Resources/$icon" || return 1
+  recolor_iconset "$tmp" "$hue" || return 1
+  /usr/bin/iconutil -c icns -o "$out" "$tmp" || return 1
+  rm -rf "$tmp"
+}
+
+# ---------------------------------------------------------------- launcher ---
+
+write_launcher() {
+  cat > "$1" <<'LAUNCHER'
+#!/bin/sh
+# Generated by claude-mac-instances. Starts this copy of Claude with its own
+# data folder, after bringing the copy up to date with the installed Claude.
+contents="${0%/MacOS/*}"
+app="${contents%/Contents}"
+data_dir="$(/usr/libexec/PlistBuddy -c 'Print :ClaudeInstanceDataDir' "$contents/Info.plist" 2>/dev/null)"
+if [ -z "$data_dir" ]; then
+  /usr/bin/osascript -e 'display alert "This Claude copy is damaged" message "Reinstall it with claude-instance install."' >/dev/null 2>&1
+  exit 1
+fi
+# Rebuild this copy if /Applications/Claude.app has changed version. Never
+# blocks the launch: on any problem the current copy simply starts.
+"$contents/Resources/claude-instance" sync --app "$app" --quiet >/dev/null 2>&1 || true
+exec "$contents/MacOS/Claude" --user-data-dir="$data_dir" "$@"
+LAUNCHER
+  chmod 755 "$1"
+}
+
+# ------------------------------------------------------------------ build ---
+
+# Build a finished, signed copy at $stage from $src.
+#   build_copy src stage name bundle_id data_dir hue identity icon_from
+build_copy() {
+  local src="$1" stage="$2" name="$3" bundle_id="$4" data_dir="$5" hue="$6" identity="$7" icon_from="$8"
+  local contents="$stage/Contents" plist="$stage/Contents/Info.plist" ent n i rank
+
+  # 1. Clone. On APFS this shares all blocks with the original (~0 bytes).
+  /bin/cp -Rc "$src" "$stage" 2>/dev/null || /usr/bin/ditto "$src" "$stage"
+
+  # 2. Anthropic's provisioning profile does not apply to the copy.
+  rm -f "$contents/embedded.provisionprofile"
+
+  # 3. Launcher and a copy of this tool for self-updating.
+  write_launcher "$contents/MacOS/$LAUNCHER_NAME"
+  /bin/cp "$(script_path)" "$contents/Resources/claude-instance"
+  chmod 755 "$contents/Resources/claude-instance"
+
+  # 4. Icon: reuse the previous build's icon, otherwise generate it. A
+  #    missing icon never blocks a build; the copy then keeps Claude's icon.
+  if [ -n "$icon_from" ] && [ -f "$icon_from" ]; then
+    /bin/cp "$icon_from" "$contents/Resources/$ICON_FILE"
+  elif ! make_icon "$src" "$hue" "$contents/Resources/$ICON_FILE" "$(dirname "$stage")"; then
+    warn "could not create the recoloured icon; keeping Claude's icon"
+    rm -f "$contents/Resources/$ICON_FILE"
+  fi
+
+  # 5. Identity. CFBundleName stays "Claude": Electron derives the helper
+  #    app names from it. The visible name comes from CFBundleDisplayName and
+  #    the bundle's file name.
+  plist_set "$plist" CFBundleIdentifier string "$bundle_id"
+  plist_set "$plist" CFBundleDisplayName string "$name"
+  plist_set "$plist" CFBundleExecutable string "$LAUNCHER_NAME"
+  if [ -f "$contents/Resources/$ICON_FILE" ]; then
+    plist_set "$plist" CFBundleIconFile string "$ICON_FILE"
+    plist_delete "$plist" CFBundleIconName   # would select Claude's Assets.car icon
+  fi
+
+  # 6. Keep claude:// (sign-in callbacks must reach the copy), drop the
+  #    Microsoft SSO scheme registered for Anthropic's bundle identifier.
+  n="$(plist_count "$plist" CFBundleURLTypes)"
+  i=$((n - 1))
+  while [ "$i" -ge 0 ]; do
+    if "$PB" -c "Print :CFBundleURLTypes:$i:CFBundleURLSchemes" "$plist" 2>/dev/null | grep -q 'msauth\.'; then
+      "$PB" -c "Delete :CFBundleURLTypes:$i" "$plist"
+    fi
+    i=$((i - 1))
+  done
+
+  # 7. Never take file types away from the original: open/drop only.
+  n="$(plist_count "$plist" CFBundleDocumentTypes)"
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    plist_set "$plist" "CFBundleDocumentTypes.$i.LSHandlerRank" string Alternate
+    i=$((i + 1))
+  done
+  n="$(plist_count "$plist" UTExportedTypeDeclarations)"
+  if [ "$n" -gt 0 ]; then
+    "$PB" -c "Print :UTImportedTypeDeclarations" "$plist" >/dev/null 2>&1 \
+      || "$PB" -c "Add :UTImportedTypeDeclarations array" "$plist"
+    i=0
+    while [ "$i" -lt "$n" ]; do
+      "$PB" -c "Copy :UTExportedTypeDeclarations:$i :UTImportedTypeDeclarations:$(plist_count "$plist" UTImportedTypeDeclarations)" "$plist"
+      i=$((i + 1))
+    done
+    plist_delete "$plist" UTExportedTypeDeclarations
+  fi
+
+  # 8. Our own settings, read by the launcher and by `sync`.
+  plist_set "$plist" ClaudeInstanceName string "$name"
+  plist_set "$plist" ClaudeInstanceDataDir string "$data_dir"
+  plist_set "$plist" ClaudeInstanceSource string "$src"
+  plist_set "$plist" ClaudeInstanceHue integer "$hue"
+  plist_set "$plist" ClaudeInstanceSignIdentity string "$identity"
+  plist_set "$plist" ClaudeInstanceToolVersion string "$TOOL_VERSION"
+  # The launcher is a script; make sure Launch Services starts it natively.
+  plist_set "$plist" LSArchitecturePriority json '["arm64","x86_64"]'
+
+  # 9. Entitlements: the original's, minus the team-bound ones, plus
+  #    permission to load Anthropic-signed frameworks into a re-signed binary.
+  ent="$(dirname "$stage")/entitlements.plist"
+  /usr/bin/codesign -d --entitlements - --xml "$src" 2>/dev/null > "$ent"
+  [ -s "$ent" ] || die "could not read entitlements of $src"
+  for k in "${RESTRICTED_ENTITLEMENTS[@]}"; do plist_delete "$ent" "$k"; done
+  plist_delete "$ent" com.apple.security.cs.disable-library-validation
+  "$PB" -c "Add :com.apple.security.cs.disable-library-validation bool true" "$ent"
+
+  # 10. Re-sign only the main binary and the outer bundle. Frameworks and
+  #     helpers keep Anthropic's signatures (and stay APFS clones).
+  sign "$identity" "$bundle_id" "$ent" "$contents/MacOS/Claude"
+  sign "$identity" "$bundle_id" "$ent" "$stage"
+  /usr/bin/codesign --verify --strict "$stage" || die "signature check of the new copy failed"
+}
+
+# Put a finished copy in place of $target (if any), keeping the old one until
+# the new one is in place.
+swap_in() {
+  local stage="$1" target="$2" old=""
+  if [ -e "$target" ]; then
+    old="$(dirname "$stage")/previous.app"
+    mv "$target" "$old"
+  fi
+  if ! mv "$stage" "$target"; then
+    [ -n "$old" ] && mv "$old" "$target"
+    die "could not move the new copy to $target"
+  fi
+  [ -n "$old" ] && rm -rf "$old"
+  "$LSREGISTER" -f "$target" >/dev/null 2>&1 || true
+  return 0
+}
+
+new_workdir() {
+  mkdir -p "$WORK_ROOT"
+  mktemp -d "$WORK_ROOT/build.XXXXXX"
+}
+
+# Serialise builds of one copy (launcher sync vs. manual commands).
+acquire_lock() {
+  local lock="$WORK_ROOT/$1.lock" tries=0
+  mkdir -p "$WORK_ROOT"
+  while ! mkdir "$lock" 2>/dev/null; do
+    # Stale lock left by a crashed build?
+    if [ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
+      rm -rf "$lock"; continue
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -lt 120 ] || die "another build of this copy is still running"
+    sleep 1
+  done
+  LOCK_DIR="$lock"
+  trap 'rm -rf "$LOCK_DIR" "${WORK_DIR:-}"' EXIT
+}
+
+# --------------------------------------------------------------- commands ---
+
+usage() {
+  cat <<EOF
+claude-instance $TOOL_VERSION - a second, independent Claude Desktop app for macOS
+
+Usage:
+  claude-instance install   [options]   Build and install the second app
+  claude-instance update    [--name N]  Rebuild it from the installed Claude now
+  claude-instance status    [--name N]  Show both apps and their state
+  claude-instance uninstall [--name N] [--purge]
+                                        Remove the second app (and with --purge
+                                        its data) by moving it to the Trash
+
+Install options:
+  --name NAME        App name                (default: "$DEFAULT_NAME")
+  --dest DIR         Install folder          (default: ~/Applications)
+  --hue DEGREES      Icon hue shift, 0-359   (default: $DEFAULT_HUE, blue)
+  --data-dir DIR     Data folder             (default: ~/Library/Application Support/NAME)
+  --sign IDENTITY    Code signing identity: auto, - (ad-hoc) or a name
+                     (default: auto = your "Apple Development" identity if
+                     present, otherwise ad-hoc)
+  --source APP       Official Claude app     (default: $DEFAULT_SOURCE)
+
+The original Claude app and its data are never modified.
+EOF
+}
+
+parse_common() { # sets NAME DEST etc. from "$@"; leftover args are an error
+  NAME="$DEFAULT_NAME"; DEST="$DEFAULT_DEST"; SOURCE="$DEFAULT_SOURCE"
+  HUE="$DEFAULT_HUE"; DATA_DIR=""; SIGN="auto"; PURGE=0; ASSUME_YES=0; APP_ARG=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name)     NAME="${2:?--name needs a value}"; shift 2 ;;
+      --dest)     DEST="$(expand_path "${2:?--dest needs a value}")"; shift 2 ;;
+      --source)   SOURCE="$(expand_path "${2:?--source needs a value}")"; shift 2 ;;
+      --hue)      HUE="${2:?--hue needs a value}"; shift 2 ;;
+      --data-dir) DATA_DIR="$(expand_path "${2:?--data-dir needs a value}")"; shift 2 ;;
+      --sign)     SIGN="${2:?--sign needs a value}"; shift 2 ;;
+      --app)      APP_ARG="$(expand_path "${2:?--app needs a value}")"; shift 2 ;;
+      --purge)    PURGE=1; shift ;;
+      --yes|-y)   ASSUME_YES=1; shift ;;
+      --quiet|-q) QUIET=1; shift ;;
+      *) die "unknown option: $1 (see claude-instance help)" ;;
+    esac
+  done
+  case "$HUE" in ''|*[!0-9]*) die "--hue must be a number from 0 to 359" ;; esac
+  [ "$HUE" -le 359 ] || die "--hue must be a number from 0 to 359"
+  [ -n "$DATA_DIR" ] || DATA_DIR="$HOME/Library/Application Support/$NAME"
+}
+
+# Locate an installed copy: --app, else NAME in DEST, else NAME in /Applications.
+find_copy() {
+  local c
+  for c in "$APP_ARG" "$DEST/$NAME.app" "/Applications/$NAME.app"; do
+    [ -n "$c" ] || continue
+    if [ -n "$(plist_get "$c/Contents/Info.plist" ClaudeInstanceToolVersion)" ]; then
+      printf '%s\n' "$c"; return 0
+    fi
+  done
+  return 1
+}
+
+cmd_install() {
+  parse_common "$@"
+  local app="$DEST/$NAME.app" slug bundle_id identity original_data
+
+  [ "$(uname -s)" = Darwin ] || die "macOS only"
+  verify_source "$SOURCE"
+  slug="$(slugify "$NAME")"
+  [ -n "$slug" ] || die "invalid name: $NAME"
+  bundle_id="local.$TOOL_NAME.$slug"
+
+  # Guard rails: never share anything with the original.
+  original_data="$HOME/Library/Application Support/Claude"
+  [ "$NAME" != "Claude" ] || die "the name must differ from \"Claude\""
+  [ "$app" != "$SOURCE" ] || die "refusing to overwrite the original app"
+  [ "$(expand_path "$DATA_DIR")" != "$original_data" ] || die "the data folder must differ from the original's"
+  if [ -e "$app" ] && [ -z "$(plist_get "$app/Contents/Info.plist" ClaudeInstanceToolVersion)" ]; then
+    die "$app exists and was not created by this tool; refusing to replace it"
+  fi
+  if is_running "$app"; then die "\"$NAME\" is running; quit it first"; fi
+
+  identity="$(resolve_identity "$SIGN")"
+  mkdir -p "$DEST"
+
+  acquire_lock "$bundle_id"
+  WORK_DIR="$(new_workdir)"
+  say "Building \"$NAME\" from $SOURCE ($(plist_get "$SOURCE/Contents/Info.plist" CFBundleShortVersionString))"
+  say "  bundle id:  $bundle_id"
+  say "  data:       $DATA_DIR"
+  say "  signature:  $(identity_label "$identity")"
+  build_copy "$SOURCE" "$WORK_DIR/$NAME.app" "$NAME" "$bundle_id" "$DATA_DIR" "$HUE" "$identity" ""
+  swap_in "$WORK_DIR/$NAME.app" "$app"
+  /usr/bin/mdimport "$app" >/dev/null 2>&1 || true
+  log "installed \"$NAME\" $(plist_get "$app/Contents/Info.plist" CFBundleShortVersionString) at $app"
+  say "Installed: $app"
+  say "Open it from Spotlight, Launchpad or the Dock and sign in with your second account."
+}
+
+# Rebuild an installed copy from its source using the settings stored in it.
+rebuild() { # app force
+  local app="$1" force="$2" plist="$1/Contents/Info.plist"
+  local name src bundle_id data_dir hue identity have want
+
+  name="$(plist_get "$plist" ClaudeInstanceName)"
+  src="$(plist_get "$plist" ClaudeInstanceSource)"
+  bundle_id="$(plist_get "$plist" CFBundleIdentifier)"
+  data_dir="$(plist_get "$plist" ClaudeInstanceDataDir)"
+  hue="$(plist_get "$plist" ClaudeInstanceHue || echo "$DEFAULT_HUE")"
+  identity="$(plist_get "$plist" ClaudeInstanceSignIdentity || echo -)"
+  [ -n "$name" ] && [ -n "$src" ] && [ -n "$data_dir" ] || die "$app was not created by this tool"
+
+  have="$(plist_get "$plist" CFBundleVersion)"
+  want="$(plist_get "$src/Contents/Info.plist" CFBundleVersion || true)"
+  [ -n "$want" ] || die "Claude not found at $src"
+  if [ "$force" = 0 ] && [ "$have" = "$want" ]; then
+    say "\"$name\" is up to date ($have)."
+    return 0
+  fi
+
+  verify_source "$src"
+  if ! identity_is_valid "$identity"; then
+    warn "signing identity $identity is no longer valid; using ad-hoc signing"
+    identity="-"
+  fi
+
+  acquire_lock "$bundle_id"
+  WORK_DIR="$(new_workdir)"
+  say "Updating \"$name\": $have -> $want"
+  build_copy "$src" "$WORK_DIR/$name.app" "$name" "$bundle_id" "$data_dir" "$hue" "$identity" \
+    "$app/Contents/Resources/$ICON_FILE"
+  swap_in "$WORK_DIR/$name.app" "$app"
+  log "updated \"$name\" $have -> $want"
+  say "Updated: $app"
+}
+
+cmd_update() {
+  parse_common "$@"
+  local app
+  app="$(find_copy)" || die "no copy named \"$NAME\" found (use --app PATH)"
+  if is_running "$app"; then die "\"$NAME\" is running; quit it first"; fi
+  rebuild "$app" 1
+}
+
+# Called by the launcher on every start, before Claude itself runs. The
+# common case (versions match) costs two plist reads.
+cmd_sync() {
+  parse_common "$@"
+  local app="$APP_ARG" src
+  [ -n "$app" ] || die "sync needs --app"
+  src="$(plist_get "$app/Contents/Info.plist" ClaudeInstanceSource || true)"
+  [ -n "$src" ] || die "$app was not created by this tool"
+  [ "$(plist_get "$app/Contents/Info.plist" CFBundleVersion)" != \
+    "$(plist_get "$src/Contents/Info.plist" CFBundleVersion || true)" ] || return 0
+  is_running "$app" && return 0
+  rebuild "$app" 0
+}
+
+cmd_status() {
+  parse_common "$@"
+  local app splist v
+  splist="$SOURCE/Contents/Info.plist"
+  printf 'Original:  %s\n' "$SOURCE"
+  if [ -f "$splist" ]; then
+    v="$(plist_get "$splist" CFBundleShortVersionString)"
+    printf '           version %s, %s, %s\n' "$v" \
+      "$(/usr/bin/codesign --verify -R="$ANTHROPIC_REQUIREMENT" "$SOURCE" 2>/dev/null && echo 'Anthropic signature valid' || echo 'SIGNATURE INVALID')" \
+      "$(is_running "$SOURCE" && echo running || echo 'not running')"
+  else
+    printf '           not installed\n'
+  fi
+  if app="$(find_copy)"; then
+    local p="$app/Contents/Info.plist"
+    printf 'Copy:      %s\n' "$app"
+    printf '           version %s%s, %s\n' "$(plist_get "$p" CFBundleShortVersionString)" \
+      "$([ "$(plist_get "$p" CFBundleVersion)" = "$(plist_get "$splist" CFBundleVersion 2>/dev/null)" ] && echo ' (in sync)' || echo ' (will update at next launch)')" \
+      "$(is_running "$app" && echo running || echo 'not running')"
+    printf '           bundle id %s, signature %s\n' "$(plist_get "$p" CFBundleIdentifier)" \
+      "$(identity_label "$(plist_get "$p" ClaudeInstanceSignIdentity || echo -)")"
+    printf '           data %s\n' "$(plist_get "$p" ClaudeInstanceDataDir)"
+  else
+    printf 'Copy:      "%s" is not installed\n' "$NAME"
+  fi
+}
+
+move_to_trash() {
+  local p="$1"
+  [ -e "$p" ] || return 0
+  /usr/bin/osascript -l JavaScript - "$p" <<'JXA' >/dev/null || die "could not move $p to the Trash"
+ObjC.import('Foundation');
+function run(argv) {
+  const url = $.NSURL.fileURLWithPath(argv[0]);
+  if (!$.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, null))
+    throw new Error('trash failed');
+  return 'ok';
+}
+JXA
+  say "  moved to Trash: $p"
+}
+
+cmd_uninstall() {
+  parse_common "$@"
+  local app plist bundle_id data_dir answer
+  app="$(find_copy)" || die "no copy named \"$NAME\" found (use --app PATH)"
+  plist="$app/Contents/Info.plist"
+  bundle_id="$(plist_get "$plist" CFBundleIdentifier)"
+  data_dir="$(plist_get "$plist" ClaudeInstanceDataDir)"
+  NAME="$(plist_get "$plist" ClaudeInstanceName || echo "$NAME")"
+  case "$bundle_id" in com.anthropic.*|"") die "refusing to remove $app" ;; esac
+  if is_running "$app"; then die "\"$NAME\" is running; quit it first"; fi
+
+  if [ "$PURGE" = 1 ] && [ "$ASSUME_YES" = 0 ]; then
+    printf 'This moves "%s" and its data (%s) to the Trash. Continue? [y/N] ' "$NAME" "$data_dir"
+    read -r answer
+    case "$answer" in y|Y|yes|YES) ;; *) die "cancelled" ;; esac
+  fi
+
+  say "Removing \"$NAME\""
+  "$LSREGISTER" -u "$app" >/dev/null 2>&1 || true
+  move_to_trash "$app"
+  if [ "$PURGE" = 1 ]; then
+    [ "$data_dir" != "$HOME/Library/Application Support/Claude" ] || die "refusing to touch the original's data"
+    move_to_trash "$data_dir"
+    move_to_trash "$HOME/Library/Preferences/$bundle_id.plist"
+    move_to_trash "$HOME/Library/Caches/$bundle_id"
+    move_to_trash "$HOME/Library/Caches/$bundle_id.ShipIt"
+    move_to_trash "$HOME/Library/HTTPStorages/$bundle_id"
+    move_to_trash "$HOME/Library/Saved Application State/$bundle_id.savedState"
+  else
+    say "  kept data: $data_dir (use --purge to remove it too)"
+  fi
+  log "uninstalled \"$NAME\" (purge=$PURGE)"
+  say "Done. The original Claude app was not touched."
+}
+
+main() {
+  local cmd="${1:-help}"
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    install)   cmd_install "$@" ;;
+    update)    cmd_update "$@" ;;
+    sync)      cmd_sync "$@" ;;
+    status)    cmd_status "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    version|--version|-v) echo "claude-instance $TOOL_VERSION" ;;
+    help|--help|-h) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"

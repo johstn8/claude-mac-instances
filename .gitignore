@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+._*
+Icon?
+
+# Built apps, icons and Claude data must never be committed
+*.app/
+*.icns
+*.iconset/
+*.asar
+Cookies*
+Local Storage/
+config.json
+claude_desktop_config.json
+
+# Logs and local tooling
+*.log
+.claude/
