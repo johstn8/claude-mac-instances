@@ -5,6 +5,25 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/). Git commit messages contain only
 the version number; this file holds the descriptions.
 
+## [1.0.2] - 2026-11-28
+
+### Fixed
+
+- A copy built from a freshly downloaded Claude, which still carries macOS's
+  quarantine flag, inherited that flag, and Gatekeeper refused to open the
+  re-signed copy. The tool now removes the flag from the copy it builds.
+- `install` now refuses a name whose bundle identifier is already used by
+  another installed app. For example, "Claude 2" and "Claude-2" both give
+  `local.claude-mac-instances.claude-2`, so the two apps would share
+  preferences and permissions.
+- LICENSE contains only the MIT licence text, so GitHub recognises it. The
+  trademark notice stays in the README.
+
+### Changed
+
+- When the original Claude has been moved, the update error says to
+  reinstall the copy with `--source`.
+
 ## [1.0.1] - 2026-11-28
 
 Checked with a second account signed in.
@@ -90,6 +109,7 @@ beta (Apple Silicon).
 - Documentation: README and docs/ARCHITECTURE.md with the investigation of
   Claude Desktop's internals, alternatives and existing projects.
 
+[1.0.2]: https://github.com/johstn8/claude-mac-instances/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/johstn8/claude-mac-instances/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/johstn8/claude-mac-instances/compare/v0.2.0...v1.0.0
 [0.2.0]: https://github.com/johstn8/claude-mac-instances/compare/v0.1.0...v0.2.0

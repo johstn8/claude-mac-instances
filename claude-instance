@@ -11,7 +11,7 @@
 
 set -euo pipefail
 
-TOOL_VERSION="1.0.1"
+TOOL_VERSION="1.0.2"
 TOOL_NAME="claude-mac-instances"
 
 PB=/usr/libexec/PlistBuddy
@@ -321,8 +321,14 @@ build_copy() {
   # The launcher is a script; make sure Launch Services starts it natively.
   plist_set "$plist" LSArchitecturePriority json '["arm64","x86_64"]'
 
-  # 9. Entitlements: the original's, minus the team-bound ones, plus
-  #    permission to load Anthropic-signed frameworks into a re-signed binary.
+  # 9. A clone of a freshly downloaded Claude inherits its quarantine flag.
+  #    Gatekeeper accepts that flag only with Anthropic's notarized signature
+  #    and would refuse to open the re-signed copy. The copy is built locally
+  #    from a verified original, like an app built with Xcode.
+  /usr/bin/xattr -dr com.apple.quarantine "$stage" 2>/dev/null || true
+
+  # 10. Entitlements: the original's, minus the team-bound ones, plus
+  #     permission to load Anthropic-signed frameworks into a re-signed binary.
   ent="$(dirname "$stage")/entitlements.plist"
   /usr/bin/codesign -d --entitlements - --xml "$src" 2>/dev/null > "$ent"
   [ -s "$ent" ] || die "could not read entitlements of $src"
@@ -330,7 +336,7 @@ build_copy() {
   plist_delete "$ent" com.apple.security.cs.disable-library-validation
   "$PB" -c "Add :com.apple.security.cs.disable-library-validation bool true" "$ent"
 
-  # 10. Re-sign only the main binary and the outer bundle. Frameworks and
+  # 11. Re-sign only the main binary and the outer bundle. Frameworks and
   #     helpers keep Anthropic's signatures (and stay APFS clones).
   sign "$identity" "$bundle_id" "$ent" "$contents/MacOS/Claude"
   sign "$identity" "$bundle_id" "$ent" "$stage"
@@ -429,6 +435,20 @@ parse_common() { # sets NAME DEST etc. from "$@"; leftover args are an error
 
 is_copy() { [ -n "$(plist_get "$1/Contents/Info.plist" ClaudeInstanceToolVersion || true)" ]; }
 
+# Paths of all apps Launch Services knows with this bundle identifier
+# (apps in the Trash are not included).
+apps_with_bundle_id() {
+  /usr/bin/osascript -l JavaScript - "$1" <<'JXA' 2>/dev/null || true
+ObjC.import('AppKit');
+function run(argv) {
+  const urls = $.NSWorkspace.sharedWorkspace.URLsForApplicationsWithBundleIdentifier(argv[0]);
+  const out = [];
+  for (let i = 0; i < urls.count; i++) out.push(urls.objectAtIndex(i).path.js);
+  return out.join('\n');
+}
+JXA
+}
+
 # Locate an installed copy: exactly --app if given, else NAME in DEST, else
 # NAME in /Applications.
 find_copy() {
@@ -466,6 +486,17 @@ cmd_install() {
   identity="$(resolve_identity "$SIGN")"
   mkdir -p "$DEST"
 
+  # Names such as "Claude 2" and "Claude-2" give the same bundle identifier;
+  # two apps with one identifier would share preferences and permissions.
+  local real_app other
+  real_app="$(cd "$DEST" && pwd -P)/$NAME.app"
+  while IFS= read -r other; do
+    [ -n "$other" ] && [ "$other" != "$real_app" ] && [ -e "$other" ] || continue
+    die "$other already uses the bundle identifier $bundle_id; uninstall it first or choose another --name"
+  done <<EOF
+$(apps_with_bundle_id "$bundle_id")
+EOF
+
   acquire_lock "$bundle_id"
   WORK_DIR="$(new_workdir)"
   say "Building \"$NAME\" from $SOURCE ($(plist_get "$SOURCE/Contents/Info.plist" CFBundleShortVersionString))"
@@ -501,7 +532,7 @@ rebuild() { # app force
 
   have="$(plist_get "$plist" CFBundleVersion)"
   want="$(plist_get "$src/Contents/Info.plist" CFBundleVersion || true)"
-  [ -n "$want" ] || die "Claude not found at $src"
+  [ -n "$want" ] || die "Claude not found at $src (if you moved it, reinstall the copy with --source)"
   if [ "$force" = 0 ] && [ "$have" = "$want" ]; then
     say "\"$name\" is up to date ($have)."
     return 0

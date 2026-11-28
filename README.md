@@ -203,7 +203,9 @@ reasons are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 4. Adds a small launcher as the bundle executable. It starts Claude's real
    binary with `--user-data-dir=<its own folder>`, after checking whether the
    copy needs a rebuild.
-5. Re-signs only the main binary and the outer bundle. Anthropic's frameworks
+5. Removes the quarantine flag the clone inherits from a freshly downloaded
+   Claude; Gatekeeper would otherwise refuse to open the re-signed copy.
+6. Re-signs only the main binary and the outer bundle. Anthropic's frameworks
    and helpers keep their original signatures. Team-bound entitlements are
    removed; `disable-library-validation` is added so the re-signed binary can
    load Anthropic-signed frameworks.

@@ -191,8 +191,10 @@ continues with the existing copy.
 - The tool refuses to use the original's data folder or name, refuses to
   replace an app it did not create, and refuses to rebuild a running copy.
 - No global security setting is changed and no administrator rights are used.
-  The copy is unquarantined only because it is built locally, like any app
-  built with Xcode.
+  A clone of a freshly downloaded Claude inherits its quarantine flag, which
+  Gatekeeper accepts only with Anthropic's notarized signature. The tool
+  removes that flag from the copy it builds, after verifying the original's
+  signature; the copy is then treated like any app built locally with Xcode.
 - The copy runs with library validation disabled (needed to load
   Anthropic-signed frameworks into a re-signed binary). The other hardened
   runtime protections stay on.
