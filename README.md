@@ -173,6 +173,17 @@ reasons are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
   Electron's `--user-data-dir` switch). The original app is unaffected either
   way.
 
+## Troubleshooting
+
+- **Signed in to the wrong account in one app:** sign out in that app, quit
+  it, open it again (so it receives `claude://` links), and sign in.
+- **The second app asks for keychain access after every Claude update:** it
+  is signed ad-hoc. Install with an Apple Development identity
+  (`--sign auto` once you have one) to make the permission stick.
+- **The second app does not start or looks outdated:** run
+  `./claude-instance status` and `./claude-instance update`. Problems of the
+  automatic update are logged to `~/Library/Logs/claude-mac-instances.log`.
+
 ## How it works
 
 `claude-instance install`:

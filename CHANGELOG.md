@@ -5,6 +5,16 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/). Git commit messages contain only
 the version number; this file holds the descriptions.
 
+## [1.0.0] - 2026-11-28
+
+First stable release. Verified with Claude Desktop 7.37095.0 on macOS 27.3
+beta (Apple Silicon).
+
+### Added
+
+- Troubleshooting section in the README.
+- Extended verification notes in docs/ARCHITECTURE.md.
+
 ## [0.2.0] - 2026-11-28
 
 ### Added
@@ -61,5 +71,6 @@ the version number; this file holds the descriptions.
 - Documentation: README and docs/ARCHITECTURE.md with the investigation of
   Claude Desktop's internals, alternatives and existing projects.
 
+[1.0.0]: https://github.com/johstn8/claude-mac-instances/compare/v0.2.0...v1.0.0
 [0.2.0]: https://github.com/johstn8/claude-mac-instances/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/johstn8/claude-mac-instances/releases/tag/v0.1.0

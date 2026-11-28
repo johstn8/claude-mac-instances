@@ -227,10 +227,18 @@ Done on the development machine (Claude 7.37095.0, macOS 27.3 beta):
 - SIGTERM quits the copy cleanly within a second; the original is unaffected.
 - Spotlight finds the copy by name and by bundle ID right after install.
 - A simulated version change triggers a rebuild by the launcher, and the copy
-  starts afterwards.
-- Uninstall moves the copy to the Trash; the original is unaffected.
+  starts afterwards (about 5 seconds in total), both in a scratch folder and
+  in `~/Applications`. Rebuilding over an installed copy needs no
+  App Management permission.
+- Uninstall moves the copy (and with `--purge` its data and preferences) to
+  the Trash; the original is unaffected.
 - After a launch, the copy owns `claude://`; the original reclaims it when it
   next starts.
+- Guard rails refuse: the name "Claude", names with `/`, `:` or a leading
+  dot, the original's data folder or anything inside or above it, `/` and the
+  home folder, replacing or removing apps the tool did not create (with or
+  without an `Info.plist`), non-Anthropic source apps, unknown signing
+  identities, and invalid hues.
 
 Steps that need a person: granting keychain access, signing in to the second
 account, and checking account-dependent features (chat, projects, artifacts,
