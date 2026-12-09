@@ -154,10 +154,11 @@ reasons are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
   integrity-protected Electron files. Both apps therefore use the same key to
   encrypt their *separate* data. Neither app can read the other's data folder
   through Claude.
-- **Not available in the second app:** Microsoft Entra / MSAL single sign-on
-  and Touch ID passkeys. Both depend on Anthropic's team-bound keychain
-  entitlements, which only Anthropic's signature can carry. Email, Google and
-  other web sign-ins work.
+- **Not available in the second app:** Microsoft Entra / MSAL single sign-on,
+  Touch ID passkeys, and passkey or password AutoFill for claude.ai. They
+  depend on entitlements tied to Anthropic's team and provisioning profile,
+  which only Anthropic's signature can carry. Email, Google and other web
+  sign-ins work.
 - **Claude in Chrome** pairs with one desktop app at a time: the extension's
   native-messaging host is registered under a fixed name, so the app that
   registered last wins.

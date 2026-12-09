@@ -5,6 +5,24 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/). Git commit messages contain only
 the version number; this file holds the descriptions.
 
+## [1.0.3] - 2026-12-09
+
+### Fixed
+
+- After the Claude update to 18.57950.1, the second app no longer started:
+  it quit silently right after a click. That Claude version added the
+  entitlement `com.apple.developer.associated-domains`, which requires
+  Anthropic's provisioning profile. macOS refused the re-signed binary ("No
+  matching profile found") and killed it at launch. The tool now removes
+  every `com.apple.developer.*` entitlement, so new ones in later Claude
+  versions cannot cause this again, and stops the build if a profile-bound
+  entitlement is left.
+
+### Changed
+
+- Limitations: passkey and password AutoFill for claude.ai are not available
+  in the second app.
+
 ## [1.0.2] - 2026-11-28
 
 ### Fixed
@@ -109,6 +127,7 @@ beta (Apple Silicon).
 - Documentation: README and docs/ARCHITECTURE.md with the investigation of
   Claude Desktop's internals, alternatives and existing projects.
 
+[1.0.3]: https://github.com/johstn8/claude-mac-instances/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/johstn8/claude-mac-instances/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/johstn8/claude-mac-instances/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/johstn8/claude-mac-instances/compare/v0.2.0...v1.0.0

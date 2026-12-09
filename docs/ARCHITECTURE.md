@@ -21,7 +21,7 @@ be handled, and the solution should be as small as possible.
 | Electron fuses | cookie encryption **on**, embedded asar integrity validation **on**, only-load-app-from-asar **on**, run-as-node / `NODE_OPTIONS` / inspect arguments **off** |
 | Data folder | Electron `userData` = `~/Library/Application Support/<app name>`; app name = `productName` "Claude" from `app.asar/package.json` |
 | Single instance | `app.requestSingleInstanceLock()` per data folder; a second process on the same folder hands over and quits |
-| Entitlements | apple-events, allow-jit, audio-input, bluetooth, camera, print, usb, location, photos, **virtualization** (Cowork VM), plus team-bound `application-identifier`, `team-identifier` and `keychain-access-groups` (WebAuthn/Touch ID, Microsoft identity, Secure Enclave device key) backed by `embedded.provisionprofile` |
+| Entitlements | apple-events, allow-jit, audio-input, bluetooth, camera, print, usb, location, photos, **virtualization** (Cowork VM), plus team-bound `application-identifier`, `team-identifier`, `keychain-access-groups` (WebAuthn/Touch ID, Microsoft identity, Secure Enclave device key) and, since 18.57950, `associated-domains` (`webcredentials:claude.ai`), backed by `embedded.provisionprofile` |
 | URL schemes | `claude://` (deep links, fallback for sign-in callbacks) and `msauth.com.anthropic.claudefordesktop://` (Microsoft SSO) |
 | Sign-in | `ASWebAuthenticationSession` (Apple's sign-in sheet) for `/sso/authorize`. The sheet hands the `claude://` callback straight back to the app that opened it, without Launch Services. Only if the sheet is unavailable or fails does Claude fall back to the system browser, whose `claude://` callback is routed by Launch Services |
 | Updates | Electron `autoUpdater` (Squirrel.Mac, JSON feed). Squirrel only installs an update whose code signature satisfies the running app's designated requirement |
@@ -109,9 +109,14 @@ and helpers keep Anthropic's signatures and stay APFS clones (the whole copy
 costs about 2 MB of real disk space). Signing uses:
 
 - the original entitlements **minus** `com.apple.application-identifier`,
-  `com.apple.developer.team-identifier` and `keychain-access-groups` (they
-  require Anthropic's provisioning profile; with them, macOS would refuse to
-  start the copy),
+  `keychain-access-groups` and every `com.apple.developer.*` entitlement
+  (such as `team-identifier`, and since Claude 18.57950
+  `associated-domains` = `webcredentials:claude.ai`). They require
+  Anthropic's provisioning profile. If the copy keeps one, AMFI refuses the
+  binary ("No matching profile found") and the kernel kills it at launch
+  with SIGKILL, without a crash report. The tool removes the whole
+  `com.apple.developer.*` family so that new entitlements of this kind in
+  later Claude versions do not break the copy,
 - **plus** `com.apple.security.cs.disable-library-validation`, because the
   re-signed main binary has a different (or no) team ID than the
   Anthropic-signed Electron Framework it loads,

@@ -11,7 +11,7 @@
 
 set -euo pipefail
 
-TOOL_VERSION="1.0.2"
+TOOL_VERSION="1.0.3"
 TOOL_NAME="claude-mac-instances"
 
 PB=/usr/libexec/PlistBuddy
@@ -31,10 +31,12 @@ DEFAULT_DEST="$HOME/Applications"
 DEFAULT_HUE=210
 
 # Entitlements of the original that are tied to Anthropic's team and
-# provisioning profile. They cannot be carried over to a re-signed copy.
+# provisioning profile. They cannot be carried over to a re-signed copy:
+# macOS kills a binary that claims one without a matching profile. Every
+# com.apple.developer.* entitlement is removed as well (see build_copy), so
+# new ones in future Claude versions do not break the copy.
 RESTRICTED_ENTITLEMENTS=(
   com.apple.application-identifier
-  com.apple.developer.team-identifier
   keychain-access-groups
 )
 
@@ -333,6 +335,13 @@ build_copy() {
   /usr/bin/codesign -d --entitlements - --xml "$src" 2>/dev/null > "$ent"
   [ -s "$ent" ] || die "could not read entitlements of $src"
   for k in "${RESTRICTED_ENTITLEMENTS[@]}"; do plist_delete "$ent" "$k"; done
+  # Top-level keys are indented by four spaces in PlistBuddy's output.
+  for k in $("$PB" -c Print "$ent" | sed -n 's/^    \(com\.apple\.developer\.[A-Za-z0-9._-]*\) = .*/\1/p'); do
+    plist_delete "$ent" "$k"
+  done
+  if "$PB" -c Print "$ent" | grep -qE '^    (com\.apple\.developer\.|com\.apple\.application-identifier |keychain-access-groups )'; then
+    die "could not remove the profile-bound entitlements of $src"
+  fi
   plist_delete "$ent" com.apple.security.cs.disable-library-validation
   "$PB" -c "Add :com.apple.security.cs.disable-library-validation bool true" "$ent"
 
